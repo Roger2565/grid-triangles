@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Grid Triangles Iframe</title>
+  <style>
+    html,body { margin:0; padding:0; width:100%; height:100%; background:#fff; overflow:hidden; }
+    #c { display:block; width:100%; height:100%; }
+    #fadeLayer { position:absolute; inset:0; pointer-events:none; transition:opacity .6s ease; opacity:0; background:#000; }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="fadeLayer" aria-hidden="true"></div>
+
+  <script>
+  (function(){
+    // -------------------- Config --------------------
+    const CONFIG = {
+      propagationDelayMin: 600,
+      propagationDelayMax: 1800,
+      doublePropagationChance: 0.01,
+      breathingAmplitudeMin: 0.02,
+      breathingAmplitudeMax: 0.08,
+      breathingFrequenyMin: 0.02,
+      breathingFrequenyMax: 0.07,
+      minInitialTrianglesPerColor: 3,
+      maxColsDesktop: 20,
+      maxColsMobile: 7,
+      minBrightness: 20,
+      bucketSize: 120
+    };
+    const CROSSFADE_MS = 1000;
+
+    // -------------------- State --------------------
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const fadeLayer = document.getElementById('fadeLayer');
+
+    let devicePR = window.devicePixelRatio || 1;
+    let side = 60;
+    let triangles = [];          // {key, pts:[{x,y},...], up, x, y}
+    let neighborsMap = {};       // key -> [neighborKeys]
+    let colorMap = {};           // key -> hex
+    let transitionMap = {};      // key -> {from,to,start,duration}
+    let triangleParams = {};     // key -> { freq, intensity, phase }
+    let propagationTimers = {};
+    let pendingColors = {};
+    let parentColors = {};       // key -> [hexs]
+    let propagationEnabled = {};
+    let propagationGloballyStopped = false;
+    let breathingActive = true;
+    let breathingTime = 0;
+    let running = true;
+    let lastTs = performance.now();
+    let iframeCurrentStep = null;
+    let fillDefault = '#ffffff';
+    let stroke = '#000000';
+    let strokeCurrent = stroke;
+    let globalStrokeTransition = null;
+    let justMixed = {};          // key -> true (appliquer double propagation une fois)
+    let arrivedOnStopped = {};   // key -> true
+    let stoppedTriangles = {};   // key -> true (cases "figées")
+    let lastReceivedFrom = {};   // targetKey -> sourceKey
+
+    // -------------------- Utils couleurs --------------------
+    function clamp(n,a,b){ return Math.max(a, Math.min(b, n)); }
+    function normalizeHex(hex){
+      if(!hex) return null;
+      hex = String(hex).trim();
+      if(hex[0] !== '#') hex = '#' + hex;
+      if(hex.length === 4) hex = '#' + hex[1]+hex[1]+hex[2]+hex[2]+hex[3]+hex[3];
+      return hex.toLowerCase();
+    }
+    function hexToRgb(hex){ hex = normalizeHex(hex); if(!hex) return {r:0,g:0,b:0}; const v = parseInt(hex.slice(1),16); return {r:(v>>16)&255, g:(v>>8)&255, b:v&255}; }
+    function rgbToHex(r,g,b){ return '#'+[r,g,b].map(x => clamp(Math.round(x),0,255).toString(16).padStart(2,'0')).join(''); }
+    function lerp(a,b,t){ return a + (b-a)*t; }
+    function interpolateHex(aHex,bHex,t){
+      aHex = normalizeHex(aHex)||'#000000';
+      bHex = normalizeHex(bHex)||'#000000';
+      const a = hexToRgb(aHex), b = hexToRgb(bHex);
+      const r = lerp(a.r,b.r,t), g = lerp(a.g,b.g,t), bl = lerp(a.b,b.b,t);
+      return rgbToHex(r,g,bl);
+    }
+    function colorEquals(a,b){ return normalizeHex(a) === normalizeHex(b); }
+
+    // Additive mix (simple perceptual-ish)
+    function mixColorsAdditive(hexs){
+      const empty = normalizeHex(fillDefault) || '#ffffff';
+      const valid = hexs.map(normalizeHex).filter(Boolean).filter(h => h !== empty);
+      if(valid.length === 0) return empty;
+      if(valid.length === 1) return normalizeHex(valid[0]);
+      const rgbs = valid.map(h => { const {r,g,b} = hexToRgb(h); return { r: Math.pow(r/255,2.2), g: Math.pow(g/255,2.2), b: Math.pow(b/255,2.2) } });
+      let r_sum=0, g_sum=0, b_sum=0;
+      rgbs.forEach(rgb => { r_sum += rgb.r; g_sum += rgb.g; b_sum += rgb.b; });
+      const n = rgbs.length;
+      let r = Math.pow(r_sum/n, 1/2.2) * 255;
+      let g = Math.pow(g_sum/n, 1/2.2) * 255;
+      let b = Math.pow(b_sum/n, 1/2.2) * 255;
+      const avg = (r+g+b)/3; const sat = 1.05;
+      r = avg + (r-avg)*sat; g = avg + (g-avg)*sat; b = avg + (b-avg)*sat;
+      r = clamp(r, CONFIG.minBrightness, 255);
+      g = clamp(g, CONFIG.minBrightness, 255);
+      b = clamp(b, CONFIG.minBrightness, 255);
+      return rgbToHex(r,g,b);
+    }
+
+    // -------------------- Grid & neighbours --------------------
+    function computeSideByScreen(w,h){
+      const minDim = Math.min(w,h);
+      if(minDim < 500) return Math.max(24, Math.floor(w / CONFIG.maxColsMobile));
+      if(minDim < 1200) return Math.max(40, Math.floor(w / 12));
+      return clamp(Math.floor(w / CONFIG.maxColsDesktop), 50, 140);
+    }
+    function triPoints(x,y,up=true){
+      const triH = Math.sqrt(3)/2*side;
+      if(up) return [{x:x,y:y-triH/2},{x:x-side/2,y:y+triH/2},{x:x+side/2,y:y+triH/2}];
+      return [{x:x,y:y+triH/2},{x:x-side/2,y:y-triH/2},{x:x+side/2,y:y-triH/2}];
+    }
+
+    function generateGrid(w,h){
+      triangles = []; neighborsMap = {};
+      let key = 0;
+      const triHloc = Math.sqrt(3)/2*side;
+      const xSpacing = side * 0.5;
+      const ySpacing = triHloc;
+      const cols = Math.ceil(w/xSpacing) + 1;
+      const rows = Math.ceil(h/ySpacing) + 1;
+      for(let r=0;r<rows;r++){
+        const y = r*ySpacing;
+        for(let c=0;c<cols;c++){
+          const x = c*xSpacing;
+          const up = (r+c)%2 === 0;
+          const pts = triPoints(x,y,up);
+          const inside = pts.every(p => p.x >= 0 && p.x <= w && p.y >= 0 && p.y <= h);
+          if(inside){
+            triangles.push({ key, pts, up, x:x, y:y });
+            key++;
+          }
+        }
+      }
+      precomputeNeighborsSpatial(w,h);
+    }
+
+    function precomputeNeighborsSpatial(width,height){
+      // bucket-based neighbor detection (robust)
+      const buckets = {};
+      function bucketKey(x,y){ return Math.floor(x/CONFIG.bucketSize) + ',' + Math.floor(y/CONFIG.bucketSize); }
+      const centers = triangles.map(t => ({ key: t.key, x: (t.pts[0].x+t.pts[1].x+t.pts[2].x)/3, y: (t.pts[0].y+t.pts[1].y+t.pts[2].y)/3, tri: t }));
+      centers.forEach(c => { const k = bucketKey(c.x,c.y); if(!buckets[k]) buckets[k] = []; buckets[k].push(c); });
+      function samePoint(p1,p2){ return Math.abs(p1.x - p2.x) < 0.1 && Math.abs(p1.y - p2.y) < 0.1; }
+      function edgesMatch(e1,e2){ return (samePoint(e1[0],e2[0]) && samePoint(e1[1],e2[1])) || (samePoint(e1[0],e2[1]) && samePoint(e1[1],e2[0])); }
+      function getEdges(tri){ const p = tri.pts; return [[p[0],p[1]],[p[1],p[2]],[p[2],p[0]]]; }
+      neighborsMap = {};
+      centers.forEach(c => {
+        const [bx,by] = bucketKey(c.x,c.y).split(',').map(Number);
+        const candidates = [];
+        for(let dx=-1;dx<=1;dx++){
+          for(let dy=-1;dy<=1;dy++){
+            const k = (bx+dx) + ',' + (by+dy);
+            if(buckets[k]) candidates.push(...buckets[k]);
+          }
+        }
+        const nbs = [];
+        const edges1 = getEdges(c.tri);
+        candidates.forEach(other => {
+          if(other.key === c.key) return;
+          const edges2 = getEdges(other.tri);
+          for(const e1 of edges1){
+            for(const e2 of edges2){
+              if(edgesMatch(e1,e2)){ nbs.push(other.key); break; }
+            }
+          }
+        });
+        neighborsMap[c.key] = Array.from(new Set(nbs));
+      });
+    }
+
+    // -------------------- Drawing --------------------
+    function draw(){
+      // global stroke transition
+      if(globalStrokeTransition){
+        const now = performance.now();
+        const t = clamp((now - globalStrokeTransition.start) / globalStrokeTransition.duration, 0, 1);
+        strokeCurrent = interpolateHex(globalStrokeTransition.from, globalStrokeTransition.to, t);
+        if(t >= 1) globalStrokeTransition = null;
+      } else strokeCurrent = stroke;
+
+      // background
+      ctx.fillStyle = fillDefault === '#000000' ? '#000000' : '#ffffff';
+      ctx.fillRect(0,0,canvas.width / devicePR, canvas.height / devicePR);
+
+      triangles.forEach(t => {
+        const key = t.key;
+        let displayColor = colorMap[key] || fillDefault;
+        if(transitionMap[key]){
+          const tr = transitionMap[key];
+          const now = performance.now();
+          const tprog = clamp((now - tr.start) / tr.duration, 0, 1);
+          displayColor = interpolateHex(tr.from, tr.to, tprog);
+          if(tprog >= 1) delete transitionMap[key];
+        }
+
+        let scale = 1;
+        if(breathingActive && normalizeHex(displayColor) !== normalizeHex(fillDefault) && triangleParams[key]){
+          const p = triangleParams[key];
+          scale = 1 + Math.sin(breathingTime * p.freq + p.phase) * p.intensity;
+        }
+
+        const cx = (t.pts[0].x + t.pts[1].x + t.pts[2].x) / 3;
+        const cy = (t.pts[0].y + t.pts[1].y + t.pts[2].y) / 3;
+        const pts = t.pts.map(p => ({ x: cx + (p.x - cx) * scale, y: cy + (p.y - cy) * scale }));
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        ctx.lineTo(pts[1].x, pts[1].y);
+        ctx.lineTo(pts[2].x, pts[2].y);
+        ctx.closePath();
+        ctx.fillStyle = displayColor;
+        ctx.fill();
+        ctx.strokeStyle = strokeCurrent;
+        ctx.stroke();
+      });
+    }
+
+    // -------------------- Transitions --------------------
+    function startTriangleTransition(key, toColor, duration = CROSSFADE_MS){
+      const from = normalizeHex(colorMap[key] || fillDefault) || normalizeHex(fillDefault);
+      const to = normalizeHex(toColor) || normalizeHex(fillDefault);
+      if(colorEquals(from,to)){
+        colorMap[key] = to;
+        return;
+      }
+      colorMap[key] = to;
+      transitionMap[key] = { from, to, start: performance.now(), duration };
+    }
+    function startGlobalStrokeTransition(toStroke){
+      const from = normalizeHex(stroke) || '#000000';
+      const to = normalizeHex(toStroke) || '#000000';
+      if(colorEquals(from,to)){ stroke = to; strokeCurrent = to; return; }
+      stroke = to;
+      globalStrokeTransition = { from, to, start: performance.now(), duration: CROSSFADE_MS };
+    }
+
+    // -------------------- Propagation core --------------------
+    function proposeColor(targetKey, colorHex, fromKey){
+      if(!pendingColors[targetKey]) pendingColors[targetKey] = [];
+      pendingColors[targetKey].push(normalizeHex(colorHex));
+      if(fromKey !== undefined && fromKey !== null) lastReceivedFrom[targetKey] = fromKey;
+    }
+
+    function applyPendingColors(){
+      for(const k in pendingColors){
+        const proposalsRaw = [...pendingColors[k]];
+        const normalized = proposalsRaw.map(normalizeHex).filter(Boolean);
+        const nonEmpty = normalized.filter(p => p !== normalizeHex(fillDefault));
+        const prevColor = normalizeHex(colorMap[k]) || normalizeHex(fillDefault);
+
+        if(colorMap[k] && normalizeHex(colorMap[k]) !== normalizeHex(fillDefault)){
+          nonEmpty.push(normalizeHex(colorMap[k]));
+        }
+
+        const distinct = Array.from(new Set(nonEmpty));
+        const didMix = distinct.length > 1;
+        const newColor = mixColorsAdditive(nonEmpty.length ? nonEmpty : [normalizeHex(fillDefault)]);
+
+        if(normalizeHex(newColor) !== normalizeHex(colorMap[k])){
+          parentColors[k] = Array.from(new Set([...(parentColors[k]||[]), ...nonEmpty]));
+          if(didMix) justMixed[k] = true;
+          const wasStoppedBefore = !!stoppedTriangles[k] && prevColor !== normalizeHex(fillDefault);
+          if(wasStoppedBefore){ arrivedOnStopped[k] = true; delete stoppedTriangles[k]; }
+          if(!triangleParams[k]){
+            triangleParams[k] = {
+              freq: CONFIG.breathingFrequenyMin + Math.random()*(CONFIG.breathingFrequenyMax-CONFIG.breathingFrequenyMin),
+              intensity: CONFIG.breathingAmplitudeMin + Math.random()*(CONFIG.breathingAmplitudeMax-CONFIG.breathingAmplitudeMin),
+              phase: Math.random()*Math.PI*2
+            };
+          }
+          if(!propagationGloballyStopped){
+            propagationEnabled[k] = true;
+            schedulePropagationFor(k);
+          }
+          startTriangleTransition(k, newColor);
+        }
+      }
+      pendingColors = {};
+    }
+
+    function schedulePropagationFor(key){
+      if(propagationGloballyStopped) return;
+      if(propagationEnabled[key] === false) return;
+      if(propagationTimers[key]) clearTimeout(propagationTimers[key]);
+      if(!colorMap[key] || normalizeHex(colorMap[key]) === normalizeHex(fillDefault)) return;
+      const delay = CONFIG.propagationDelayMin + Math.random()*(CONFIG.propagationDelayMax-CONFIG.propagationDelayMin);
+      propagationTimers[key] = setTimeout(()=> propagateFrom(key), delay);
+    }
+
+    function propagateFrom(key){
+      if(!running) return;
+      if(!colorMap[key] || normalizeHex(colorMap[key]) === normalizeHex(fillDefault)) return;
+      const neighbors = Array.isArray(neighborsMap[key]) ? neighborsMap[key].filter(n => n !== undefined && n !== null) : [];
+      if(!neighbors || neighbors.length === 0) return;
+
+      const prev = (lastReceivedFrom[key] !== undefined && lastReceivedFrom[key] !== null) ? lastReceivedFrom[key] : null;
+      let candidates = neighbors.filter(n => n !== prev);
+
+      if(candidates.length === 0){
+        if(neighbors.length === 1) candidates = [...neighbors];
+        else return;
+      }
+
+      const stepNum = parseInt(iframeCurrentStep, 10);
+      const groupA = new Set([1,8,12,21,29]);
+      const groupB = new Set([3,4,7,9,20,22,23,30,31,32]);
+
+      const hasJustMixed = !!justMixed[key];
+      const hasArrivedOnStopped = !!arrivedOnStopped[key];
+      let allowDouble = false;
+      if(groupA.has(stepNum)) allowDouble = hasJustMixed;
+      else if(groupB.has(stepNum)) allowDouble = hasJustMixed || hasArrivedOnStopped;
+      else allowDouble = false;
+
+      if(candidates.length === 1) allowDouble = false;
+
+      const shuffled = [...candidates].sort(()=>0.5 - Math.random());
+      const targets = [];
+      if(allowDouble){ targets.push(shuffled[0]); if(shuffled.length > 1) targets.push(shuffled[1]); }
+      else targets.push(shuffled[0]);
+
+      if(justMixed[key]) delete justMixed[key];
+      if(arrivedOnStopped[key]) delete arrivedOnStopped[key];
+
+      targets.forEach(t => {
+        let colorToSend = colorMap[key];
+        if(Math.random() < 0.5 && parentColors[key] && parentColors[key].length > 0){
+          const ancestors = [...parentColors[key]];
+          colorToSend = ancestors[Math.floor(Math.random()*ancestors.length)];
+        }
+        proposeColor(t, colorToSend, key);
+      });
+
+      setTimeout(()=>{
+        applyPendingColors();
+        targets.forEach(tk => {
+          triangleParams[tk] = triangleParams[tk] || {
+            freq: CONFIG.breathingFrequenyMin + Math.random()*(CONFIG.breathingFrequenyMax - CONFIG.breathingFrequenyMin),
+            intensity: CONFIG.breathingAmplitudeMin + Math.random()*(CONFIG.breathingAmplitudeMax - CONFIG.breathingAmplitudeMin),
+            phase: Math.random()*Math.PI*2
+          };
+          if(!propagationGloballyStopped && propagationEnabled[tk] !== false) schedulePropagationFor(tk);
+        });
+        // disable emitter visually
+        startTriangleTransition(key, fillDefault);
+        delete triangleParams[key];
+        propagationEnabled[key] = false;
+        if(propagationTimers[key]) { clearTimeout(propagationTimers[key]); delete propagationTimers[key]; }
+      }, 50 + Math.random()*100);
+    }
+
+    function startPropagation(){
+      for(const k in colorMap) {
+        if(colorMap[k] && normalizeHex(colorMap[k]) !== normalizeHex(fillDefault)) schedulePropagationFor(k);
+      }
+    }
+
+    function stopAllPropagation(){
+      for(const k in propagationTimers) clearTimeout(propagationTimers[k]);
+      propagationTimers = {};
+    }
+
+    function stopPropagationOfExistingTriangles(){
+      propagationGloballyStopped = true;
+      stopAllPropagation();
+      for(const k in colorMap){
+        if(colorMap[k] && normalizeHex(colorMap[k]) !== normalizeHex(fillDefault)){
+          propagationEnabled[k] = false;
+          stoppedTriangles[k] = true;
+        }
+      }
+    }
+
+    // -------------------- Initial selection --------------------
+    let resetTriangles = true;
+    function computeBorderKeys(){
+      const borderKeys = new Set();
+      try {
+        const w = window.innerWidth || (canvas && canvas.width) || 0;
+        const h = window.innerHeight || (canvas && canvas.height) || 0;
+        const margin = Math.max(8, Math.round(side * 0.75));
+        for(const t of triangles){
+          const pts = t.pts;
+          if(pts.some(p => p.x <= margin || p.x >= (w - margin) || p.y <= margin || p.y >= (h - margin))){
+            borderKeys.add(t.key);
+          }
+        }
+      } catch(e){ console.warn('computeBorderKeys failed', e); }
+      return borderKeys;
+    }
+
+    function selectRandomInitialColored(colors, counts = []){
+      propagationGloballyStopped = false;
+      stopAllPropagation();
+      pendingColors = {};
+
+      const prevMovingKeys = new Set(Object.keys(triangleParams).map(k => Number(k)));
+      if(resetTriangles){
+        parentColors = {};
+        colorMap = {};
+        triangleParams = {};
+        propagationEnabled = {};
+        transitionMap = {};
+      }
+
+      const use = (Array.isArray(colors) && colors.length > 0) ? colors.map(normalizeHex).filter(Boolean) : ['#ff0000','#00ff00','#0000ff'];
+      while(use.length < 3) use.push(fillDefault);
+      while(counts.length < 3) counts.push(0);
+
+      const keyToIndex = {};
+      for(let i=0;i<triangles.length;i++) keyToIndex[triangles[i].key] = i;
+      const allIdx = [...Array(triangles.length).keys()];
+      for(let i=allIdx.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [allIdx[i], allIdx[j]] = [allIdx[j], allIdx[i]]; }
+
+      const borderKeys = computeBorderKeys();
+      const buckets = { borderAvailNonMoving:[], borderAvailMoving:[], holeNonMoving:[], holeMoving:[], borderOccNonMoving:[], borderOccMoving:[], restNonMoving:[], restMoving:[] };
+
+      for(const idx of allIdx){
+        const key = triangles[idx].key;
+        const isBorder = borderKeys.has(key);
+        const isMoving = prevMovingKeys.has(Number(key));
+        const occupied = !!(colorMap[key] && normalizeHex(colorMap[key]) !== normalizeHex(fillDefault));
+
+        if(isBorder && !occupied && !isMoving) buckets.borderAvailNonMoving.push(idx);
+        else if(!isBorder && !occupied && !isMoving) buckets.borderAvailMoving.push(idx);
+        else if(isBorder && occupied && !isMoving) buckets.holeNonMoving.push(idx);
+        else if(!isBorder && occupied && !isMoving) buckets.holeMoving.push(idx);
+        else if(!isBorder && !occupied && !isMoving) buckets.borderOccNonMoving.push(idx);
+        else if(isBorder && occupied && isMoving) buckets.borderOccMoving.push(idx);
+        else if(!isBorder && occupied && !isMoving) buckets.restNonMoving.push(idx);
+        else if(!isBorder && occupied && isMoving) buckets.restMoving.push(idx);
+        else {
+          if(!isMoving) buckets.restNonMoving.push(idx); else buckets.restMoving.push(idx);
+        }
+      }
+
+      function takeNextIndex(){
+        const order = [ 'borderAvailNonMoving', 'borderAvailMoving', 'holeNonMoving', 'holeMoving', 'borderOccNonMoving', 'borderOccMoving', 'restNonMoving', 'restMoving' ];
+        for(const name of order) if(buckets[name] && buckets[name].length > 0) return buckets[name].shift();
+        return null;
+      }
+
+      for(let g=0; g<use.length; g++){
+        const colorHex = use[g] || normalizeHex(fillDefault);
+        const n = Math.max(0, counts[g] || 0);
+        for(let k=0;k<n;k++){
+          const idxTaken = takeNextIndex();
+          if(idxTaken === null) break;
+          const key = triangles[idxTaken].key;
+          const wasMoving = prevMovingKeys.has(Number(key));
+          const existingColor = (colorMap[key] && normalizeHex(colorMap[key])) || normalizeHex(fillDefault);
+          if(wasMoving && normalizeHex(existingColor) !== normalizeHex(fillDefault)){
+            const mixed = mixColorsAdditive([existingColor, normalizeHex(colorHex)]);
+            parentColors[key] = Array.from(new Set([...(parentColors[key]||[]), existingColor, normalizeHex(colorHex)]));
+            startTriangleTransition(key, mixed);
+            propagationEnabled[key] = true;
+          } else {
+            startTriangleTransition(key, colorHex);
+            triangleParams[key] = triangleParams[key] || {
+              freq: CONFIG.breathingFrequenyMin + Math.random()*(CONFIG.breathingFrequenyMax - CONFIG.breathingFrequenyMin),
+              intensity: CONFIG.breathingAmplitudeMin + Math.random()*(CONFIG.breathingAmplitudeMax - CONFIG.breathingAmplitudeMin),
+              phase: Math.random()*Math.PI*2
+            };
+            propagationEnabled[key] = true;
+            parentColors[key] = Array.from(new Set([...(parentColors[key]||[]), normalizeHex(colorHex)]));
+          }
+        }
+      }
+
+      breathingActive = true;
+      for(const k in colorMap) {
+        if(colorMap[k] && normalizeHex(colorMap[k]) !== normalizeHex(fillDefault)) {
+          if(!propagationGloballyStopped && propagationEnabled[k] !== false) schedulePropagationFor(k);
+        }
+      }
+    }
+
+    // -------------------- Resize & loop --------------------
+    function resize(){
+      devicePR = window.devicePixelRatio || 1;
+      const w = window.innerWidth, h = window.innerHeight;
+      side = computeSideByScreen(w,h);
+      canvas.width = Math.floor(w * devicePR);
+      canvas.height = Math.floor(h * devicePR);
+      ctx.setTransform(devicePR, 0, 0, devicePR, 0, 0);
+      generateGrid(w,h);
+      draw();
+    }
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      if(resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resize, 160);
+    });
+
+    function loop(ts){
+      if(!running) return;
+      const dt = (ts - lastTs)/1000;
+      lastTs = ts;
+      breathingTime += dt;
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    // -------------------- Parent communication --------------------
+    function safeParse(msg){ try { return typeof msg === 'string' ? JSON.parse(msg) : msg; } catch(e){ return msg; } }
+    window.addEventListener('message', e => {
+      // accept messages only from parent
+      if(e.source !== window.parent) return;
+      const data = safeParse(e.data);
+      if(!data || typeof data !== 'object' || !data.type) return;
+
+      if(data.type === 'invert-theme'){
+        const inverted = !!data.inverted;
+        const oldEmpty = normalizeHex(fillDefault) || '#ffffff';
+        if(inverted){
+          fillDefault = '#000000';
+          fadeLayer.style.opacity = '0.02';
+          startGlobalStrokeTransition('#ffffff');
+          document.body.style.backgroundColor = '#000000';
+        } else {
+          fillDefault = '#ffffff';
+          fadeLayer.style.opacity = '0';
+          startGlobalStrokeTransition('#000000');
+          document.body.style.backgroundColor = '#ffffff';
+        }
+        // convert existing empties
+        const newEmpty = normalizeHex(fillDefault);
+        for(const k in colorMap){
+          if(normalizeHex(colorMap[k]) === oldEmpty){
+            startTriangleTransition(k, newEmpty);
+            delete triangleParams[k];
+            propagationEnabled[k] = false;
+            if(propagationTimers[k]) { clearTimeout(propagationTimers[k]); delete propagationTimers[k]; }
+          }
+        }
+        draw();
+      }
+
+      if(data.type === 'rgb'){
+        resetTriangles = (data.reset ?? true);
+        const colors = Array.isArray(data.colors) ? data.colors.slice(0,3).map(normalizeHex).filter(Boolean) : null;
+        const counts = Array.isArray(data.counts) ? data.counts.slice(0,3).map(n => Math.max(0, Number(n) || 0)) : [0,0,0];
+        if(typeof data.step !== 'undefined' && data.step !== null) iframeCurrentStep = String(data.step);
+        else iframeCurrentStep = null;
+        if(colors && colors.length > 0) selectRandomInitialColored(colors, counts);
+        else selectRandomInitialColored(['#ff0000','#00ff00','#0000ff'], counts);
+      } else if(data.type === 'toggle'){
+        breathingActive = false;
+        stopAllPropagation();
+        pendingColors = {};
+      } else if(data.type === 'stop'){
+        running = false;
+        stopAllPropagation();
+        pendingColors = {};
+      } else if(data.type === 'stop-propagation'){
+        stopPropagationOfExistingTriangles();
+      } else if(data.type === 'random'){
+        selectRandomInitialColored(null, [1,1,1]);
+      }
+      // console.log('iframe received', data.type);
+    });
+
+    // send ready
+    try { window.parent.postMessage({ type: 'iframe-ready' }, '*'); } catch(e){}
+
+    // -------------------- Init --------------------
+    resize();
+    lastTs = performance.now();
+    requestAnimationFrame(loop);
+
+    // Expose a debug helper on window (optional)
+    window.__triState = () => ({ trianglesCount: triangles.length, colored: Object.keys(colorMap).length, neighborsMapSize: Object.keys(neighborsMap).length });
+
+  })();
+  </script>
+</body>
+</html>
